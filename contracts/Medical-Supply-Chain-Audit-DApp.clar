@@ -1,0 +1,307 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-invalid-status (err u103))
+(define-constant err-already-exists (err u104))
+(define-constant err-invalid-batch (err u105))
+
+(define-data-var next-batch-id uint u1)
+(define-data-var next-audit-id uint u1)
+
+(define-map batches
+  { batch-id: uint }
+  {
+    product-name: (string-ascii 100),
+    manufacturer: principal,
+    quantity: uint,
+    manufacture-date: uint,
+    expiry-date: uint,
+    status: (string-ascii 20),
+    current-holder: principal,
+    created-at: uint
+  }
+)
+
+(define-map batch-history
+  { batch-id: uint, sequence: uint }
+  {
+    from-holder: principal,
+    to-holder: principal,
+    timestamp: uint,
+    location: (string-ascii 100),
+    temperature: int,
+    notes: (string-ascii 200)
+  }
+)
+
+(define-map batch-sequence-counter
+  { batch-id: uint }
+  { count: uint }
+)
+
+(define-map audits
+  { audit-id: uint }
+  {
+    batch-id: uint,
+    auditor: principal,
+    audit-date: uint,
+    compliance-score: uint,
+    findings: (string-ascii 500),
+    status: (string-ascii 20)
+  }
+)
+
+(define-map authorized-manufacturers
+  { manufacturer: principal }
+  { authorized: bool, name: (string-ascii 100) }
+)
+
+(define-map authorized-auditors
+  { auditor: principal }
+  { authorized: bool, certification: (string-ascii 100) }
+)
+
+(define-map supply-chain-participants
+  { participant: principal }
+  { 
+    authorized: bool,
+    participant-type: (string-ascii 50),
+    name: (string-ascii 100)
+  }
+)
+
+(define-public (authorize-manufacturer (manufacturer principal) (name (string-ascii 100)))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set authorized-manufacturers
+      { manufacturer: manufacturer }
+      { authorized: true, name: name }
+    ))
+  )
+)
+
+(define-public (authorize-auditor (auditor principal) (certification (string-ascii 100)))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set authorized-auditors
+      { auditor: auditor }
+      { authorized: true, certification: certification }
+    ))
+  )
+)
+
+(define-public (authorize-participant (participant principal) (participant-type (string-ascii 50)) (name (string-ascii 100)))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set supply-chain-participants
+      { participant: participant }
+      { 
+        authorized: true,
+        participant-type: participant-type,
+        name: name
+      }
+    ))
+  )
+)
+
+(define-public (create-batch 
+  (product-name (string-ascii 100))
+  (quantity uint)
+  (manufacture-date uint)
+  (expiry-date uint))
+  (let
+    (
+      (batch-id (var-get next-batch-id))
+      (manufacturer-info (map-get? authorized-manufacturers { manufacturer: tx-sender }))
+    )
+    (asserts! (is-some manufacturer-info) err-unauthorized)
+    (asserts! (get authorized (unwrap-panic manufacturer-info)) err-unauthorized)
+    
+    (map-set batches
+      { batch-id: batch-id }
+      {
+        product-name: product-name,
+        manufacturer: tx-sender,
+        quantity: quantity,
+        manufacture-date: manufacture-date,
+        expiry-date: expiry-date,
+        status: "manufactured",
+        current-holder: tx-sender,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (map-set batch-sequence-counter
+      { batch-id: batch-id }
+      { count: u0 }
+    )
+    
+    (var-set next-batch-id (+ batch-id u1))
+    (ok batch-id)
+  )
+)
+
+(define-public (transfer-batch 
+  (batch-id uint)
+  (to-holder principal)
+  (location (string-ascii 100))
+  (temperature int)
+  (notes (string-ascii 200)))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (sequence-info (map-get? batch-sequence-counter { batch-id: batch-id }))
+      (participant-info (map-get? supply-chain-participants { participant: to-holder }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (is-some sequence-info) err-not-found)
+    (asserts! (is-some participant-info) err-unauthorized)
+    
+    (let
+      (
+        (batch (unwrap-panic batch-info))
+        (sequence-count (get count (unwrap-panic sequence-info)))
+        (participant (unwrap-panic participant-info))
+      )
+      (asserts! (is-eq (get current-holder batch) tx-sender) err-unauthorized)
+      (asserts! (get authorized participant) err-unauthorized)
+      
+      (map-set batch-history
+        { batch-id: batch-id, sequence: sequence-count }
+        {
+          from-holder: tx-sender,
+          to-holder: to-holder,
+          timestamp: stacks-block-height,
+          location: location,
+          temperature: temperature,
+          notes: notes
+        }
+      )
+      
+      (map-set batches
+        { batch-id: batch-id }
+        (merge batch { current-holder: to-holder })
+      )
+      
+      (map-set batch-sequence-counter
+        { batch-id: batch-id }
+        { count: (+ sequence-count u1) }
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (update-batch-status (batch-id uint) (new-status (string-ascii 20)))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    
+    (let
+      (
+        (batch (unwrap-panic batch-info))
+      )
+      (asserts! (is-eq (get current-holder batch) tx-sender) err-unauthorized)
+      
+      (map-set batches
+        { batch-id: batch-id }
+        (merge batch { status: new-status })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (create-audit 
+  (batch-id uint)
+  (compliance-score uint)
+  (findings (string-ascii 500)))
+  (let
+    (
+      (audit-id (var-get next-audit-id))
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (auditor-info (map-get? authorized-auditors { auditor: tx-sender }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (is-some auditor-info) err-unauthorized)
+    (asserts! (get authorized (unwrap-panic auditor-info)) err-unauthorized)
+    (asserts! (<= compliance-score u100) err-invalid-status)
+    
+    (map-set audits
+      { audit-id: audit-id }
+      {
+        batch-id: batch-id,
+        auditor: tx-sender,
+        audit-date: stacks-block-height,
+        compliance-score: compliance-score,
+        findings: findings,
+        status: "completed"
+      }
+    )
+    
+    (var-set next-audit-id (+ audit-id u1))
+    (ok audit-id)
+  )
+)
+
+(define-read-only (get-batch (batch-id uint))
+  (map-get? batches { batch-id: batch-id })
+)
+
+(define-read-only (get-batch-history (batch-id uint) (sequence uint))
+  (map-get? batch-history { batch-id: batch-id, sequence: sequence })
+)
+
+(define-read-only (get-audit (audit-id uint))
+  (map-get? audits { audit-id: audit-id })
+)
+
+(define-read-only (get-manufacturer-info (manufacturer principal))
+  (map-get? authorized-manufacturers { manufacturer: manufacturer })
+)
+
+(define-read-only (get-auditor-info (auditor principal))
+  (map-get? authorized-auditors { auditor: auditor })
+)
+
+(define-read-only (get-participant-info (participant principal))
+  (map-get? supply-chain-participants { participant: participant })
+)
+
+(define-read-only (get-batch-sequence-count (batch-id uint))
+  (map-get? batch-sequence-counter { batch-id: batch-id })
+)
+
+(define-read-only (get-next-batch-id)
+  (var-get next-batch-id)
+)
+
+(define-read-only (get-next-audit-id)
+  (var-get next-audit-id)
+)
+
+(define-read-only (is-authorized-manufacturer (manufacturer principal))
+  (match (map-get? authorized-manufacturers { manufacturer: manufacturer })
+    manufacturer-info (get authorized manufacturer-info)
+    false
+  )
+)
+
+(define-read-only (is-authorized-auditor (auditor principal))
+  (match (map-get? authorized-auditors { auditor: auditor })
+    auditor-info (get authorized auditor-info)
+    false
+  )
+)
+
+(define-read-only (is-authorized-participant (participant principal))
+  (match (map-get? supply-chain-participants { participant: participant })
+    participant-info (get authorized participant-info)
+    false
+  )
+)
