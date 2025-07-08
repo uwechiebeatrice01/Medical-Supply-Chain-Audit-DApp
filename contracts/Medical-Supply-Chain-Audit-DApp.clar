@@ -9,6 +9,12 @@
 (define-data-var next-batch-id uint u1)
 (define-data-var next-audit-id uint u1)
 
+(define-constant err-invalid-severity (err u106))
+(define-constant err-batch-recalled (err u107))
+(define-constant err-alert-exists (err u108))
+
+(define-data-var next-alert-id uint u1)
+
 (define-map batches
   { batch-id: uint }
   {
@@ -304,4 +310,116 @@
     participant-info (get authorized participant-info)
     false
   )
+)
+
+
+(define-map quality-alerts
+  { alert-id: uint }
+  {
+    batch-id: uint,
+    reporter: principal,
+    severity: uint,
+    alert-type: (string-ascii 50),
+    description: (string-ascii 300),
+    created-at: uint,
+    status: (string-ascii 20)
+  }
+)
+
+(define-map batch-recalls
+  { batch-id: uint }
+  {
+    recalled: bool,
+    recall-date: uint,
+    recall-reason: (string-ascii 200),
+    recalled-by: principal
+  }
+)
+
+(define-map batch-alert-count
+  { batch-id: uint }
+  { count: uint }
+)
+
+(define-public (create-quality-alert 
+  (batch-id uint)
+  (severity uint)
+  (alert-type (string-ascii 50))
+  (description (string-ascii 300)))
+  (let
+    (
+      (alert-id (var-get next-alert-id))
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (auditor-authorized (is-authorized-auditor tx-sender))
+      (manufacturer-authorized (is-authorized-manufacturer tx-sender))
+      (alert-count-info (map-get? batch-alert-count { batch-id: batch-id }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (or auditor-authorized manufacturer-authorized) err-unauthorized)
+    (asserts! (and (>= severity u1) (<= severity u5)) err-invalid-severity)
+    
+    (map-set quality-alerts
+      { alert-id: alert-id }
+      {
+        batch-id: batch-id,
+        reporter: tx-sender,
+        severity: severity,
+        alert-type: alert-type,
+        description: description,
+        created-at: stacks-block-height,
+        status: "active"
+      }
+    )
+    
+    (map-set batch-alert-count
+      { batch-id: batch-id }
+      { count: (+ (default-to u0 (get count alert-count-info)) u1) }
+    )
+    
+    (var-set next-alert-id (+ alert-id u1))
+    (ok alert-id)
+  )
+)
+
+(define-public (initiate-recall (batch-id uint) (recall-reason (string-ascii 200)))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (existing-recall (map-get? batch-recalls { batch-id: batch-id }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (or (is-authorized-auditor tx-sender) (is-eq tx-sender contract-owner)) err-unauthorized)
+    (asserts! (is-none existing-recall) err-already-exists)
+    
+    (map-set batch-recalls
+      { batch-id: batch-id }
+      {
+        recalled: true,
+        recall-date: stacks-block-height,
+        recall-reason: recall-reason,
+        recalled-by: tx-sender
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (is-batch-recalled (batch-id uint))
+  (match (map-get? batch-recalls { batch-id: batch-id })
+    recall-info (get recalled recall-info)
+    false
+  )
+)
+
+(define-read-only (get-quality-alert (alert-id uint))
+  (map-get? quality-alerts { alert-id: alert-id })
+)
+
+(define-read-only (get-batch-recall-info (batch-id uint))
+  (map-get? batch-recalls { batch-id: batch-id })
+)
+
+(define-read-only (get-batch-alert-count (batch-id uint))
+  (default-to u0 (get count (map-get? batch-alert-count { batch-id: batch-id })))
 )
