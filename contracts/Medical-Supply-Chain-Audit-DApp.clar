@@ -13,6 +13,10 @@
 (define-constant err-batch-recalled (err u107))
 (define-constant err-alert-exists (err u108))
 
+(define-constant err-batch-expired (err u109))
+(define-constant err-expiry-config-exists (err u110))
+(define-constant warning-threshold-default u144)
+
 (define-data-var next-alert-id uint u1)
 
 (define-map batches
@@ -422,4 +426,134 @@
 
 (define-read-only (get-batch-alert-count (batch-id uint))
   (default-to u0 (get count (map-get? batch-alert-count { batch-id: batch-id })))
+)
+
+
+(define-map batch-expiry-config
+  { batch-id: uint }
+  { 
+    warning-threshold-blocks: uint,
+    expiry-alert-sent: bool,
+    warning-alert-sent: bool
+  }
+)
+
+(define-map expiry-alerts
+  { alert-id: uint }
+  {
+    batch-id: uint,
+    alert-type: (string-ascii 20),
+    blocks-until-expiry: uint,
+    created-at: uint
+  }
+)
+
+(define-public (configure-expiry-monitoring (batch-id uint) (warning-blocks uint))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (existing-config (map-get? batch-expiry-config { batch-id: batch-id }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (is-none existing-config) err-expiry-config-exists)
+    (asserts! (is-eq (get manufacturer (unwrap-panic batch-info)) tx-sender) err-unauthorized)
+    
+    (map-set batch-expiry-config
+      { batch-id: batch-id }
+      {
+        warning-threshold-blocks: warning-blocks,
+        expiry-alert-sent: false,
+        warning-alert-sent: false
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (check-and-alert-expiry (batch-id uint))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (config-info (map-get? batch-expiry-config { batch-id: batch-id }))
+      (alert-id (var-get next-alert-id))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (is-some config-info) err-not-found)
+    
+    (let
+      (
+        (batch (unwrap-panic batch-info))
+        (config (unwrap-panic config-info))
+        (current-block stacks-block-height)
+        (expiry-block (get expiry-date batch))
+        (warning-threshold (get warning-threshold-blocks config))
+      )
+      (if (>= current-block expiry-block)
+        (if (not (get expiry-alert-sent config))
+          (begin
+            (map-set expiry-alerts
+              { alert-id: alert-id }
+              {
+                batch-id: batch-id,
+                alert-type: "expired",
+                blocks-until-expiry: u0,
+                created-at: current-block
+              }
+            )
+            (map-set batch-expiry-config
+              { batch-id: batch-id }
+              (merge config { expiry-alert-sent: true })
+            )
+            (var-set next-alert-id (+ alert-id u1))
+            (ok "expired-alert-created")
+          )
+          (ok "expired-alert-exists")
+        )
+        (if (and (<= (- expiry-block current-block) warning-threshold) (not (get warning-alert-sent config)))
+          (begin
+            (map-set expiry-alerts
+              { alert-id: alert-id }
+              {
+                batch-id: batch-id,
+                alert-type: "warning",
+                blocks-until-expiry: (- expiry-block current-block),
+                created-at: current-block
+              }
+            )
+            (map-set batch-expiry-config
+              { batch-id: batch-id }
+              (merge config { warning-alert-sent: true })
+            )
+            (var-set next-alert-id (+ alert-id u1))
+            (ok "warning-alert-created")
+          )
+          (ok "no-alert-needed")
+        )
+      )
+    )
+  )
+)
+
+(define-read-only (get-batch-expiry-status (batch-id uint))
+  (match (map-get? batches { batch-id: batch-id })
+    batch-info 
+      (let ((current-block stacks-block-height) (expiry-block (get expiry-date batch-info)))
+        (if (>= current-block expiry-block)
+          "expired"
+          (if (<= (- expiry-block current-block) warning-threshold-default)
+            "warning"
+            "valid"
+          )
+        )
+      )
+    "not-found"
+  )
+)
+
+(define-read-only (get-expiry-alert (alert-id uint))
+  (map-get? expiry-alerts { alert-id: alert-id })
+)
+
+(define-read-only (get-batch-expiry-config (batch-id uint))
+  (map-get? batch-expiry-config { batch-id: batch-id })
 )
