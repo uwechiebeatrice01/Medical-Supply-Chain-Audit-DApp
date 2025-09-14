@@ -557,3 +557,106 @@
 (define-read-only (get-batch-expiry-config (batch-id uint))
   (map-get? batch-expiry-config { batch-id: batch-id })
 )
+
+(define-map consolidated-lots
+  { lot-id: uint }
+  {
+    consolidated-by: principal,
+    product-name: (string-ascii 100),
+    total-quantity: uint,
+    consolidation-date: uint,
+    status: (string-ascii 20)
+  }
+)
+
+(define-map lot-batch-mapping
+  { lot-id: uint, batch-sequence: uint }
+  { 
+    original-batch-id: uint,
+    quantity-included: uint
+  }
+)
+
+(define-map batch-consolidation-status
+  { batch-id: uint }
+  { 
+    consolidated: bool,
+    lot-id: uint,
+    quantity-used: uint
+  }
+)
+
+(define-data-var next-lot-id uint u1)
+
+(define-public (consolidate-batches (batch-id-1 uint) (quantity-1 uint) (batch-id-2 uint) (quantity-2 uint))
+  (let
+    (
+      (lot-id (var-get next-lot-id))
+      (batch-1-info (map-get? batches { batch-id: batch-id-1 }))
+      (batch-2-info (map-get? batches { batch-id: batch-id-2 }))
+    )
+    (asserts! (is-some batch-1-info) err-not-found)
+    (asserts! (is-some batch-2-info) err-not-found)
+    (asserts! (is-authorized-participant tx-sender) err-unauthorized)
+    
+    (let 
+      (
+        (batch-1 (unwrap-panic batch-1-info))
+        (batch-2 (unwrap-panic batch-2-info))
+      )
+      (asserts! (is-eq (get current-holder batch-1) tx-sender) err-unauthorized)
+      (asserts! (is-eq (get current-holder batch-2) tx-sender) err-unauthorized)
+      (asserts! (>= (get quantity batch-1) quantity-1) err-invalid-batch)
+      (asserts! (>= (get quantity batch-2) quantity-2) err-invalid-batch)
+      (asserts! (is-eq (get product-name batch-1) (get product-name batch-2)) err-invalid-batch)
+      
+      (map-set consolidated-lots
+        { lot-id: lot-id }
+        {
+          consolidated-by: tx-sender,
+          product-name: (get product-name batch-1),
+          total-quantity: (+ quantity-1 quantity-2),
+          consolidation-date: stacks-block-height,
+          status: "active"
+        }
+      )
+      
+      (map-set lot-batch-mapping
+        { lot-id: lot-id, batch-sequence: u0 }
+        { original-batch-id: batch-id-1, quantity-included: quantity-1 }
+      )
+      
+      (map-set lot-batch-mapping
+        { lot-id: lot-id, batch-sequence: u1 }
+        { original-batch-id: batch-id-2, quantity-included: quantity-2 }
+      )
+      
+      (map-set batch-consolidation-status
+        { batch-id: batch-id-1 }
+        { consolidated: true, lot-id: lot-id, quantity-used: quantity-1 }
+      )
+      
+      (map-set batch-consolidation-status
+        { batch-id: batch-id-2 }
+        { consolidated: true, lot-id: lot-id, quantity-used: quantity-2 }
+      )
+      
+      (var-set next-lot-id (+ lot-id u1))
+      (ok lot-id)
+    )
+  )
+)
+
+
+
+(define-read-only (get-consolidated-lot (lot-id uint))
+  (map-get? consolidated-lots { lot-id: lot-id })
+)
+
+(define-read-only (get-lot-batch-composition (lot-id uint) (sequence uint))
+  (map-get? lot-batch-mapping { lot-id: lot-id, batch-sequence: sequence })
+)
+
+(define-read-only (get-batch-consolidation-info (batch-id uint))
+  (map-get? batch-consolidation-status { batch-id: batch-id })
+)
