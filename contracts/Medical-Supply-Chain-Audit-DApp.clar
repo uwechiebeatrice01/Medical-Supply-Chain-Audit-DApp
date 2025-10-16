@@ -660,3 +660,165 @@
 (define-read-only (get-batch-consolidation-info (batch-id uint))
   (map-get? batch-consolidation-status { batch-id: batch-id })
 )
+
+
+(define-data-var next-certification-id uint u1)
+
+(define-map batch-certifications
+  { certification-id: uint }
+  {
+    batch-id: uint,
+    certification-type: (string-ascii 50),
+    certifier: principal,
+    issued-at: uint,
+    valid-until: uint,
+    status: (string-ascii 20),
+    verification-details: (string-ascii 200)
+  }
+)
+
+(define-map certification-types
+  { cert-type: (string-ascii 50) }
+  { 
+    active: bool,
+    description: (string-ascii 100),
+    required-for-transfer: bool
+  }
+)
+
+(define-map authorized-certifiers
+  { certifier: principal }
+  { 
+    authorized: bool,
+    organization: (string-ascii 100),
+    certification-types: (list 5 (string-ascii 50))
+  }
+)
+
+(define-map batch-certification-index
+  { batch-id: uint, cert-type: (string-ascii 50) }
+  { 
+    certification-id: uint,
+    is-active: bool
+  }
+)
+
+(define-public (register-certification-type 
+  (cert-type (string-ascii 50))
+  (description (string-ascii 100))
+  (required bool))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set certification-types
+      { cert-type: cert-type }
+      { active: true, description: description, required-for-transfer: required }
+    ))
+  )
+)
+
+(define-public (authorize-certifier 
+  (certifier principal)
+  (organization (string-ascii 100))
+  (cert-types (list 5 (string-ascii 50))))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set authorized-certifiers
+      { certifier: certifier }
+      { authorized: true, organization: organization, certification-types: cert-types }
+    ))
+  )
+)
+
+(define-public (issue-certification
+  (batch-id uint)
+  (cert-type (string-ascii 50))
+  (valid-blocks uint)
+  (details (string-ascii 200)))
+  (let
+    (
+      (cert-id (var-get next-certification-id))
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (certifier-info (map-get? authorized-certifiers { certifier: tx-sender }))
+      (cert-type-info (map-get? certification-types { cert-type: cert-type }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (asserts! (is-some certifier-info) err-unauthorized)
+    (asserts! (is-some cert-type-info) err-invalid-status)
+    (asserts! (get authorized (unwrap-panic certifier-info)) err-unauthorized)
+    (asserts! (get active (unwrap-panic cert-type-info)) err-invalid-status)
+    
+    (map-set batch-certifications
+      { certification-id: cert-id }
+      {
+        batch-id: batch-id,
+        certification-type: cert-type,
+        certifier: tx-sender,
+        issued-at: stacks-block-height,
+        valid-until: (+ stacks-block-height valid-blocks),
+        status: "active",
+        verification-details: details
+      }
+    )
+    
+    (map-set batch-certification-index
+      { batch-id: batch-id, cert-type: cert-type }
+      { certification-id: cert-id, is-active: true }
+    )
+    
+    (var-set next-certification-id (+ cert-id u1))
+    (ok cert-id)
+  )
+)
+
+(define-public (revoke-certification (certification-id uint))
+  (let
+    (
+      (cert-info (map-get? batch-certifications { certification-id: certification-id }))
+    )
+    (asserts! (is-some cert-info) err-not-found)
+    (asserts! (or (is-eq tx-sender contract-owner) 
+                  (is-eq tx-sender (get certifier (unwrap-panic cert-info)))) 
+              err-unauthorized)
+    
+    (let ((cert (unwrap-panic cert-info)))
+      (map-set batch-certifications
+        { certification-id: certification-id }
+        (merge cert { status: "revoked" })
+      )
+      
+      (map-set batch-certification-index
+        { batch-id: (get batch-id cert), cert-type: (get certification-type cert) }
+        { certification-id: certification-id, is-active: false }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-certification (certification-id uint))
+  (map-get? batch-certifications { certification-id: certification-id })
+)
+
+(define-read-only (get-batch-certification-status (batch-id uint) (cert-type (string-ascii 50)))
+  (map-get? batch-certification-index { batch-id: batch-id, cert-type: cert-type })
+)
+
+(define-read-only (is-batch-certified (batch-id uint) (cert-type (string-ascii 50)))
+  (match (map-get? batch-certification-index { batch-id: batch-id, cert-type: cert-type })
+    index-info (and (get is-active index-info)
+                    (match (map-get? batch-certifications { certification-id: (get certification-id index-info) })
+                      cert-info (and (is-eq (get status cert-info) "active")
+                                     (< stacks-block-height (get valid-until cert-info)))
+                      false
+                    ))
+    false
+  )
+)
+
+(define-read-only (get-certifier-info (certifier principal))
+  (map-get? authorized-certifiers { certifier: certifier })
+)
+
+(define-read-only (get-certification-type-info (cert-type (string-ascii 50)))
+  (map-get? certification-types { cert-type: cert-type })
+)
