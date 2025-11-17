@@ -822,3 +822,106 @@
 (define-read-only (get-certification-type-info (cert-type (string-ascii 50)))
   (map-get? certification-types { cert-type: cert-type })
 )
+
+
+(define-map entity-performance-metrics
+  { entity: principal }
+  { 
+    total-batches-handled: uint,
+    total-audits-passed: uint,
+    total-audits-failed: uint,
+    total-quality-alerts: uint,
+    total-recalls: uint,
+    quality-score: uint,
+    last-updated: uint
+  }
+)
+
+(define-map batch-quality-scores
+  { batch-id: uint }
+  { 
+    overall-score: uint,
+    audit-score: uint,
+    alert-penalty: uint,
+    expiry-management-score: uint,
+    calculated-at: uint
+  }
+)
+
+(define-public (calculate-batch-quality-score (batch-id uint))
+  (let
+    (
+      (batch-info (map-get? batches { batch-id: batch-id }))
+      (alert-count (get-batch-alert-count batch-id))
+      (recall-info (map-get? batch-recalls { batch-id: batch-id }))
+      (expiry-config (map-get? batch-expiry-config { batch-id: batch-id }))
+    )
+    (asserts! (is-some batch-info) err-not-found)
+    (let
+      (
+        (alert-penalty (if (> alert-count u0) (* alert-count u10) u0))
+        (recall-penalty (if (is-some recall-info) u50 u0))
+        (expiry-bonus (if (is-some expiry-config) u20 u0))
+        (base-score u100)
+        (final-score (if (>= base-score (+ alert-penalty recall-penalty))
+                        (+ (- base-score (+ alert-penalty recall-penalty)) expiry-bonus)
+                        u0))
+      )
+      (map-set batch-quality-scores
+        { batch-id: batch-id }
+        { 
+          overall-score: final-score,
+          audit-score: u0,
+          alert-penalty: (+ alert-penalty recall-penalty),
+          expiry-management-score: expiry-bonus,
+          calculated-at: stacks-block-height
+        }
+      )
+      (ok final-score)
+    )
+  )
+)
+
+(define-public (update-entity-reputation (entity principal))
+  (let
+    (
+      (current-metrics (default-to 
+        { total-batches-handled: u0, total-audits-passed: u0, total-audits-failed: u0, 
+          total-quality-alerts: u0, total-recalls: u0, quality-score: u100, last-updated: u0 }
+        (map-get? entity-performance-metrics { entity: entity })))
+    )
+    (let
+      (
+        (total-audits (+ (get total-audits-passed current-metrics) (get total-audits-failed current-metrics)))
+        (pass-rate (if (> total-audits u0) 
+                      (/ (* (get total-audits-passed current-metrics) u100) total-audits) 
+                      u100))
+        (alert-penalty (* (get total-quality-alerts current-metrics) u2))
+        (recall-penalty (* (get total-recalls current-metrics) u15))
+        (reputation-score (if (>= pass-rate (+ alert-penalty recall-penalty))
+                            (- pass-rate (+ alert-penalty recall-penalty))
+                            u0))
+      )
+      (map-set entity-performance-metrics
+        { entity: entity }
+        (merge current-metrics { quality-score: reputation-score, last-updated: stacks-block-height })
+      )
+      (ok reputation-score)
+    )
+  )
+)
+
+(define-read-only (get-entity-reputation (entity principal))
+  (map-get? entity-performance-metrics { entity: entity })
+)
+
+(define-read-only (get-batch-quality-score (batch-id uint))
+  (map-get? batch-quality-scores { batch-id: batch-id })
+)
+
+(define-read-only (is-high-reputation-entity (entity principal))
+  (match (map-get? entity-performance-metrics { entity: entity })
+    metrics (>= (get quality-score metrics) u70)
+    false
+  )
+)
